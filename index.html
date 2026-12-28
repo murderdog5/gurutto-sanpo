@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ぐるっと散歩</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1b1a1d);--ink:light-dark(#19171c,#f3f1f4);--sub:light-dark(#625d68,#aaa4b1);--line:light-dark(#d5d1d9,#45414b);--field:light-dark(#f4f2f5,#29272d);--red:#e0322b;--warn:light-dark(#b3201a,#ff8d85)}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,"Hiragino Sans","Noto Sans JP",sans-serif;display:grid;grid-template-columns:380px minmax(0,1fr)}
+main{overflow-y:auto;padding:24px}
+#map{height:100%;background:#e8e6e3;z-index:0}
+h1{font-size:30px;line-height:1.1;margin:0 0 20px}
+label,.lab{display:block;font-weight:600;font-size:14px;margin-bottom:4px}
+.row{display:flex;gap:8px}.row>*{flex:1}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:18px}
+input{width:100%;height:46px;padding:0 12px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:inherit;font:inherit}
+button,.btn{min-height:46px;padding:0 14px;border:1px solid var(--line);border-radius:8px;background:none;color:inherit;font:inherit;font-weight:600;cursor:pointer;display:grid;place-items:center;text-decoration:none;text-align:center}
+button:disabled{opacity:.5;cursor:default}
+.row>.fit{flex:none}
+#go{width:100%;min-height:54px;margin-top:18px;background:var(--red);border-color:var(--red);color:#fff;font-size:18px}
+:focus-visible{outline:3px solid #3f7de0;outline-offset:2px}
+p{margin:8px 0;font-size:14px;color:var(--sub)}
+#hits{display:grid;gap:6px;margin-top:8px}
+#hits button{text-align:left;place-items:center start;font-weight:400;font-size:14px;padding:8px 12px}
+#msg{color:var(--ink);min-height:22px}#msg.bad{color:var(--warn);font-weight:600}
+#out{border-top:1px solid var(--line);margin-top:12px;padding-top:16px}
+.big{font-size:44px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}.big small{font-size:18px;margin:0 10px 0 2px}
+#note{font-size:15px;color:var(--ink)}
+#out .row{margin-top:8px}
+.km{background:#19171c;color:#fff;border-radius:12px;font:600 12px/22px system-ui,sans-serif;text-align:center;white-space:nowrap}
+.arr svg{display:block}
+@media(max-width:760px){body{grid-template-columns:minmax(0,1fr);grid-template-rows:46% 54%}#map{order:-1}main{padding:16px}h1{font-size:24px;margin-bottom:12px}.two{margin-top:12px}#go{margin-top:12px}}
+</style>
+</head>
+<body>
+<main>
+<h1>ぐるっと散歩</h1>
+<form id="search">
+  <label for="q">開始地点</label>
+  <div class="row"><input id="q" placeholder="駅名・住所" autocomplete="off"><button class="fit" id="find">検索</button></div>
+</form>
+<div id="hits"></div>
+<div class="row" style="margin-top:8px"><button id="here" type="button">現在地を使う</button></div>
+<p id="where">地図を押しても開始地点を選べます。</p>
+<form id="plan">
+  <div class="two">
+    <div><label for="km">距離（km）</label><input id="km" type="number" inputmode="decimal" min="0.5" max="15" step="any" value="3"></div>
+    <div><label for="min">時間（分）</label><input id="min" type="number" inputmode="numeric" min="5" max="600" step="any" placeholder="空欄で自動"></div>
+  </div>
+  <p>片方だけでも作れます。空欄は1分80mで計算します。</p>
+  <button id="go">ルートを作る</button>
+</form>
+<p id="msg" role="status"></p>
+<section id="out" hidden>
+  <div class="big"><span id="rk"></span><small>km</small><span id="rm"></span><small>分</small></div>
+  <p id="note"></p>
+  <div class="row"><button id="again" type="button">別のルート</button><button id="back" type="button">前のルート</button></div>
+  <div class="row"><button id="track" type="button" aria-pressed="false">現在位置を追う</button><button id="gpx" type="button">GPXを保存</button></div>
+  <div class="row"><a class="btn" id="gm" target="_blank" rel="noopener">Googleマップで開く</a></div>
+  <p>Googleマップでは経由地8か所だけを渡すため、間の道が変わることがあります。</p>
+</section>
+</main>
+<div id="map" aria-label="地図"></div>
+
+<script id="core">
+// ---- ルート作成（画面に依存しない部分）----
+// 道路データを「交差点などの点」と「点どうしを結ぶ道」に変換する
+const ROAD={footway:1,path:1.05,pedestrian:1,living_street:1,residential:1,track:1.1,cycleway:1.1,unclassified:1.05,service:1.2,road:1.1,steps:1.3,tertiary:1.15,tertiary_link:1.2,secondary:1.3,secondary_link:1.3,primary:1.5,primary_link:1.5,trunk:1.8,trunk_link:1.8};
+function buildGraph(els,lat0,lon0){
+  const kx=111320*Math.cos(lat0*Math.PI/180),ky=110950;
+  const pos=new Map();for(const e of els)if(e.type==='node')pos.set(e.id,e);
+  const id=new Map(),lat=[],lon=[],x=[],y=[],ea=[],eb=[],el=[],ec=[];
+  const node=k=>{let i=id.get(k);if(i===undefined){const p=pos.get(k);if(!p)return -1;i=lat.length;id.set(k,i);lat.push(p.lat);lon.push(p.lon);x.push((p.lon-lon0)*kx);y.push((p.lat-lat0)*ky)}return i};
+  for(const w of els){
+    if(w.type!=='way')continue;
+    const t=w.tags||{},f=ROAD[t.highway],ok=/^(yes|designated|permissive)$/.test(t.foot||'');
+    if(!f||t.area==='yes'||/^(no|private|use_sidepath)$/.test(t.foot||''))continue;
+    if(!ok&&(/^(no|private)$/.test(t.access||'')||t.motorroad==='yes'))continue;
+    if(/^(driveway|parking_aisle|drive-through)$/.test(t.service||''))continue;
+    for(let i=1;i<w.nodes.length;i++){
+      const a=node(w.nodes[i-1]),b=node(w.nodes[i]);if(a<0||b<0||a===b)continue;
+      ea.push(a);eb.push(b);const l=Math.hypot(x[a]-x[b],y[a]-y[b]);el.push(l);ec.push(l*f);
+    }
+  }
+  const n=lat.length,m=ea.length,head=new Int32Array(n+1),to=new Int32Array(2*m),eid=new Int32Array(2*m);
+  for(let i=0;i<m;i++){head[ea[i]+1]++;head[eb[i]+1]++}
+  for(let i=0;i<n;i++)head[i+1]+=head[i];
+  const at=head.slice();
+  for(let i=0;i<m;i++){to[at[ea[i]]]=eb[i];eid[at[ea[i]]++]=i;to[at[eb[i]]]=ea[i];eid[at[eb[i]]++]=i}
+  // つながっている道のまとまりを調べ、最大のまとまりだけを使う（孤立した道を避ける）
+  const comp=new Int32Array(n).fill(-1);let main=-1,best=0,c=0;
+  for(let s=0;s<n;s++){if(comp[s]>=0)continue;const st=[s];comp[s]=c;let k=0;while(st.length){const u=st.pop();k++;for(let j=head[u];j<head[u+1];j++)if(comp[to[j]]<0){comp[to[j]]=c;st.push(to[j])}}if(k>best){best=k;main=c}c++}
+  return{n,m,lat,lon,x,y,head,to,eid,el,ec,comp,main,g:new Float64Array(n),mark:new Int32Array(n),prev:new Int32Array(n),pe:new Int32Array(n),run:0};
+}
+function nearest(G,px,py){let b=-1,d=Infinity;for(let i=0;i<G.n;i++){if(G.comp[i]!==G.main)continue;const q=(G.x[i]-px)**2+(G.y[i]-py)**2;if(q<d){d=q;b=i}}return b}
+// 2点間の最短経路（A*法）。一度通った道は費用を6倍にして避ける
+function shortest(G,s,t,used){
+  const run=++G.run,{g,mark,prev,pe,x,y,head,to,eid,ec}=G,hk=[],hv=[];
+  const push=(k,v)=>{let i=hk.length;while(i){const p=(i-1)>>1;if(hk[p]<=k)break;hk[i]=hk[p];hv[i]=hv[p];i=p}hk[i]=k;hv[i]=v};
+  const pop=()=>{const r=hv[0],k=hk.pop(),v=hv.pop(),n=hk.length;if(n){let i=0;for(;;){let c=2*i+1;if(c>=n)break;if(c+1<n&&hk[c+1]<hk[c])c++;if(hk[c]>=k)break;hk[i]=hk[c];hv[i]=hv[c];i=c}hk[i]=k;hv[i]=v}return r};
+  const h=i=>Math.hypot(x[i]-x[t],y[i]-y[t]);
+  g[s]=0;mark[s]=run;push(h(s),s);const done=new Set();
+  while(hk.length){
+    const u=pop();if(u===t)break;if(done.has(u))continue;done.add(u);
+    for(let j=head[u];j<head[u+1];j++){const v=to[j],e=eid[j],q=g[u]+ec[e]*(used[e]?6:1);if(mark[v]!==run||q<g[v]){mark[v]=run;g[v]=q;prev[v]=u;pe[v]=e;push(q+h(v),v)}}
+  }
+  if(mark[t]!==run)return null;
+  const ns=[],es=[];for(let u=t;u!==s;u=prev[u]){ns.push(u);es.push(pe[u])}
+  return{ns:ns.reverse(),es:es.reverse()};
+}
+function join(G,stops){
+  const used=new Uint8Array(G.m),ns=[stops[0]],es=[];
+  for(let i=1;i<stops.length;i++){
+    if(stops[i]===stops[i-1])continue;
+    const p=shortest(G,stops[i-1],stops[i],used);if(!p)return null;
+    for(let k=0;k<p.es.length;k++){
+      used[p.es[k]]=1;
+      // 行ってすぐ同じ道を戻る「ひげ」は削る
+      if(es.length&&es[es.length-1]===p.es[k]){es.pop();ns.pop()}else{es.push(p.es[k]);ns.push(p.ns[k])}
+    }
+  }
+  let len=0;for(const e of es)len+=G.el[e];
+  return{ns,len};
+}
+// 25m以内にルートの別の部分がある割合（往復や、平行な道の往復を見つける）
+function overlap(G,ns,len){
+  const P=[];let d=0,next=0;
+  for(let i=1;i<ns.length;i++){const a=ns[i-1],b=ns[i],l=Math.hypot(G.x[a]-G.x[b],G.y[a]-G.y[b]);while(next<=d+l&&l){const t=(next-d)/l;P.push([G.x[a]+(G.x[b]-G.x[a])*t,G.y[a]+(G.y[b]-G.y[a])*t,next]);next+=20}d+=l}
+  let c=0;for(const p of P)for(const q of P){const s=Math.abs(p[2]-q[2]);if(Math.min(s,len-s)>120&&(p[0]-q[0])**2+(p[1]-q[1])**2<625){c++;break}}
+  return P.length?c/P.length:1;
+}
+// 開始地点を通る円をランダムな向きに置き、円周の3〜5点を順に回って戻る。距離が合うまで円を伸縮する
+function candidate(G,s,D,rnd){
+  const th=rnd()*2*Math.PI,dir=rnd()<.5?1:-1,k=3+Math.floor(rnd()*3),sq=.75+rnd()*.5;
+  const pts=[];for(let i=1;i<=k;i++){const a=Math.PI+dir*2*Math.PI*(i+(rnd()-.5)*.5)/(k+1),r=.85+rnd()*.3;pts.push([1+Math.cos(a)*r,Math.sin(a)*r*sq])}
+  let R=D/(2*Math.PI*1.2),best=null;
+  for(let it=0;it<6;it++){
+    const stops=[s,...pts.map(([u,v])=>nearest(G,G.x[s]+R*(u*Math.cos(th)-v*Math.sin(th)),G.y[s]+R*(u*Math.sin(th)+v*Math.cos(th)))),s];
+    const p=join(G,stops);if(!p||p.len<1){R*=1.3;continue}
+    const err=Math.abs(p.len-D)/D;
+    if(!best||err<best.err)best={...p,err,th};
+    if(err<.02)break;
+    R*=Math.min(1.5,Math.max(.6,D/p.len));
+  }
+  if(best){best.ov=overlap(G,best.ns,best.len);best.score=Math.max(0,best.err-.02)*4+best.ov}
+  return best;
+}
+async function makeLoop(G,s,D,rnd=Math.random,lastTh=null,budget=5000){
+  const t0=Date.now();let best=null;
+  for(let i=0;i<24;i++){
+    const c=candidate(G,s,D,rnd);
+    if(c){if(lastTh!==null&&Math.cos(c.th-lastTh)>.8)c.score+=.1;if(!best||c.score<best.score)best=c}
+    if(best&&i>=4&&best.score<.06||best&&Date.now()-t0>budget)break;
+    await new Promise(r=>setTimeout(r));
+  }
+  // 合う長さの一周がない場所では、半分の距離まで行って同じ道を戻る
+  if(!best||best.err>.15)for(let i=0;i<12;i++){
+    const th=rnd()*2*Math.PI;let R=D/2.4;
+    for(let k=0;k<5;k++){
+      const t=nearest(G,G.x[s]+R*Math.cos(th),G.y[s]+R*Math.sin(th)),p=t===s?null:join(G,[s,t]);
+      if(!p){R*=1.3;continue}
+      const err=Math.abs(p.len*2-D)/D;
+      if(!best||err<best.err-(best.back?0:.1))best={ns:[...p.ns,...p.ns.slice(0,-1).reverse()],len:p.len*2,err,th,ov:1,back:true};
+      R*=Math.min(1.5,Math.max(.6,D/2/p.len));
+    }
+  }
+  return best;
+}
+// 距離と時間の入力を整理する。空欄は分速80mで補う
+function planOf(kmText,minText){
+  const a=kmText.trim(),b=minText.trim();let km=a?Number(a):null,min=b?Number(b):null;
+  if(km===null&&min===null)return{error:'距離か時間を入力してください。'};
+  if(min!==null&&!(min>=5&&min<=600))return{error:'時間は5〜600分で入力してください。'};
+  if(km===null){km=min*.08;if(km<.5||km>15)return{error:`${min}分は約${km.toFixed(1)}kmになります。距離が0.5〜15kmに収まる7〜187分で入力してください。`}}
+  if(!(km>=.5&&km<=15))return{error:'距離は0.5〜15kmで入力してください。'};
+  const kmh=min===null?4.8:km/(min/60);
+  if(kmh>7)return{error:`${km}kmを${min}分で回るには時速${kmh.toFixed(1)}kmが必要で、歩きでは間に合いません。${Math.ceil(km/.08)}分以上が目安です。`};
+  return{km,min};
+}
+</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+{
+const $=i=>document.getElementById(i);
+const say=(t,bad)=>{$('msg').textContent=t;$('msg').className=bad?'bad':''};
+if(!window.L)say('地図の部品を読み込めませんでした。ネット接続を確認して開き直してください。',true);
+const saved=(()=>{try{return JSON.parse(localStorage.getItem('walk'))||{}}catch{return{}}})();
+const save=()=>{try{localStorage.setItem('walk',JSON.stringify({start,km:$('km').value,min:$('min').value}))}catch{}};
+let start=saved.start||null,cache=null,hist=[],cur=-1,busy=false,watch=null,me=null;
+if('km' in saved){$('km').value=saved.km;$('min').value=saved.min}
+
+const map=L.map('map').setView(start?[start.lat,start.lon]:[43.0687,141.3508],15);
+const gsi=L.tileLayer('https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png',{maxZoom:19,maxNativeZoom:18,attribution:'<a href="https://maps.gsi.go.jp/development/ichiran.html">国土地理院</a> | 道路データ © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'}).addTo(map);
+const osm=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',referrerPolicy:'strict-origin-when-cross-origin'});
+L.control.layers({'国土地理院（日本）':gsi,'OpenStreetMap（海外）':osm}).addTo(map);
+const layer=L.layerGroup().addTo(map);
+const pin=L.marker(map.getCenter(),{draggable:true,title:'開始地点',zIndexOffset:1000,icon:L.divIcon({className:'',iconSize:[30,38],iconAnchor:[15,37],html:'<svg width="30" height="38" viewBox="0 0 30 38"><path d="M15 37C8 27 2 22 2 14a13 13 0 0 1 26 0c0 8-6 13-13 23z" fill="#19171c" stroke="#fff" stroke-width="2"/><circle cx="15" cy="14" r="5" fill="#fff"/></svg>'})});
+
+function setStart(lat,lon,name,move){
+  start={lat,lon,name};pin.setLatLng([lat,lon]).addTo(map);
+  $('where').textContent='開始地点：'+name;$('hits').replaceChildren();
+  hist=[];cur=-1;layer.clearLayers();$('out').hidden=true;say('');save();
+  if(move)map.setView([lat,lon],16);
+}
+if(start){pin.setLatLng([start.lat,start.lon]).addTo(map);$('where').textContent='開始地点：'+start.name}
+map.on('click',e=>{if(!busy){const p=e.latlng.wrap();setStart(p.lat,p.lng,'地図で選んだ場所')}});
+pin.on('dragend',()=>{const p=pin.getLatLng().wrap();setStart(p.lat,p.lng,'地図で選んだ場所')});
+
+const geoErr=e=>say(e.code===1?'位置情報が許可されていません。住所検索か地図で選んでください。':'現在地を取得できませんでした。住所検索か地図で選んでください。',true);
+$('here').onclick=()=>{
+  if(!navigator.geolocation)return geoErr({});
+  say('現在地を調べています…');
+  navigator.geolocation.getCurrentPosition(p=>{if(!busy)setStart(p.coords.latitude,p.coords.longitude,`現在地（誤差 約${Math.round(p.coords.accuracy)}m）`,true)},geoErr,{enableHighAccuracy:true,timeout:15000});
+};
+async function getJSON(url,opt={},ms=12000){const c=new AbortController(),t=setTimeout(()=>c.abort(),ms);try{const r=await fetch(url,{...opt,signal:c.signal});if(!r.ok)throw Error(r.status);return await r.json()}finally{clearTimeout(t)}}
+$('search').onsubmit=async e=>{
+  e.preventDefault();const q=$('q').value.trim();if(!q||busy)return;
+  $('find').disabled=true;say('検索しています…');$('hits').replaceChildren();
+  const s=encodeURIComponent(q);let hits=[],fail=0;
+  try{hits=(await getJSON(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&accept-language=ja&q=${s}`)).map(h=>[+h.lat,+h.lon,h.display_name])}catch{fail++}
+  if(!hits.length)try{hits=(await getJSON(`https://msearch.gsi.go.jp/address-search/AddressSearch?q=${s}`)).slice(0,5).map(h=>[h.geometry.coordinates[1],h.geometry.coordinates[0],h.properties.title])}catch{fail++}
+  $('find').disabled=false;
+  if(!hits.length)return say(fail===2?'検索サービスにつながりませんでした。地図で選んでください。':'見つかりませんでした。別の書き方で試すか、地図で選んでください。',true);
+  say('');
+  $('hits').replaceChildren(...hits.map(([a,b,n])=>{const x=document.createElement('button');x.type='button';x.textContent=n;x.onclick=()=>{if(!busy)setStart(a,b,n.split(/[,、]/)[0],true)};return x}));
+};
+
+async function loadRoads(D){
+  const r=Math.round(D*.32+250),long=D>8000;
+  if(cache&&cache.lat===start.lat&&cache.lon===start.lon&&cache.r>=r&&(long||!cache.long))return cache.G;
+  const kinds=Object.keys(ROAD).filter(k=>!long||k!=='service').join('|');
+  const q=`[out:json][timeout:40];way(around:${r},${start.lat.toFixed(6)},${start.lon.toFixed(6)})[highway~"^(${kinds})$"];out body qt;>;out skel qt;`;
+  for(const u of['https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter']){
+    let j;try{j=await getJSON(u,{method:'POST',body:new URLSearchParams({data:q})},45000)}catch{say('混み合っているため、別のサーバーから道路データを読み込んでいます…');continue}
+    if(j.remark&&/error/i.test(j.remark))continue;
+    const G=buildGraph(j.elements,start.lat,start.lon);
+    cache={lat:start.lat,lon:start.lon,r,long,G};return G;
+  }
+  throw Error('道路データを取得できませんでした。1分ほど待ってからもう一度押してください。');
+}
+async function create(){
+  if(busy)return;
+  if(!start)return say('先に開始地点を選んでください。',true);
+  const p=planOf($('km').value,$('min').value);if(p.error)return say(p.error,true);
+  busy=true;$('go').disabled=$('again').disabled=true;pin.dragging?.disable();save();
+  try{
+    const D=p.km*1000;say('周辺の道路データを読み込んでいます…');
+    const G=await loadRoads(D);say('ルートを探しています…');await new Promise(r=>setTimeout(r,30));
+    const s=G.n?nearest(G,0,0):-1,gap=s<0?Infinity:Math.hypot(G.x[s],G.y[s]);
+    if(gap>300)throw Error('300m以内に歩ける道がありません。開始地点を道の近くに移してください。');
+    const c=await makeLoop(G,s,Math.max(200,D-2*gap),Math.random,hist[cur]?.th??null);
+    if(!c)throw Error('一周できる道が見つかりませんでした。開始地点か距離を変えてください。');
+    const o=[start.lat,start.lon],pts=[o,...c.ns.map(i=>[G.lat[i],G.lon[i]]),o];
+    hist=hist.slice(0,cur+1);hist.push({pts,len:c.len+2*gap,want:D,min:p.min,ov:c.ov,back:c.back,th:c.th});cur=hist.length-1;show();
+    if(innerWidth<=760)$('out').scrollIntoView({block:'start'});
+  }catch(e){say(e.message,true)}
+  busy=false;$('go').disabled=$('again').disabled=false;pin.dragging?.enable();
+}
+function along(pts,step){ // ルート上をstepメートルごとに区切った地点と進行方向
+  const out=[];let d=0,next=step;
+  for(let i=1;i<pts.length;i++){const a=pts[i-1],b=pts[i],l=map.distance(a,b);while(l&&next<=d+l){const t=(next-d)/l,dx=(b[1]-a[1])*Math.cos(a[0]*Math.PI/180),dy=b[0]-a[0];out.push({p:[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t],deg:Math.atan2(dx,dy)*180/Math.PI,d:next});next+=step}d+=l}
+  return out;
+}
+function show(){
+  const r=hist[cur],km=r.len/1000,normal=Math.round(r.len/80),min=r.min===null?normal:r.min,kmh=km/(min/60);
+  layer.clearLayers();
+  L.polyline(r.pts,{color:'#fff',weight:10,opacity:.9,interactive:false}).addTo(layer);
+  const line=L.polyline(r.pts,{color:'#e0322b',weight:5,interactive:false}).addTo(layer);
+  for(const a of along(r.pts,Math.max(150,r.len/14)))L.marker(a.p,{interactive:false,icon:L.divIcon({className:'arr',iconSize:[18,18],html:`<svg width="18" height="18" viewBox="0 0 18 18" style="transform:rotate(${a.deg}deg)"><path d="M9 2l6 12-6-3-6 3z" fill="#e0322b" stroke="#fff" stroke-width="1.5"/></svg>`})}).addTo(layer);
+  for(const a of along(r.pts,r.len>6000?2000:1000))if(r.len-a.d>150)L.marker(a.p,{interactive:false,zIndexOffset:500,icon:L.divIcon({className:'km',iconSize:[84,22],html:`${a.d/1000}km ${Math.round(min*a.d/r.len)}分`})}).addTo(layer);
+  map.fitBounds(line.getBounds(),{padding:[36,36]});
+  $('rk').textContent=km.toFixed(2);$('rm').textContent=Math.round(min);
+  const n=[];
+  if(r.min===null)n.push('1分80m（時速4.8km）で歩いた時間です。');
+  else if(min-normal>=5)n.push(`普通に歩くと約${normal}分なので、約${Math.round(min-normal)}分は休憩や寄り道に使えます。`);
+  else if(normal-min>=3)n.push(`時速${kmh.toFixed(1)}kmの早歩きが必要です（普通に歩くと約${normal}分）。`);
+  else n.push('普通に歩く速さ（時速4.8km）でほぼちょうど回れます。');
+  if(Math.abs(r.len-r.want)/r.want>.08)n.push(`希望の${(r.want/1000).toFixed(1)}kmに合う道が周辺になく、近い距離で作りました。`);
+  if(r.back)n.push('周辺に合う長さの一周がないため、同じ道を往復します。');
+  else if(r.ov>.2)n.push(`約${Math.round(r.ov*100)}%は同じ道かすぐ隣の道を通ります。`);
+  $('note').textContent=n.join('');$('back').disabled=cur<1;$('out').hidden=false;say('');
+  const k=[];for(let i=1;i<=8;i++)k.push(along(r.pts,r.len/9.001)[i-1]);
+  const f=p=>p.map(v=>v.toFixed(6)).join(','),o=f(r.pts[0]);
+  $('gm').href=`https://www.google.com/maps/dir/?api=1&travelmode=walking&origin=${o}&destination=${o}&waypoints=${encodeURIComponent(k.filter(Boolean).map(a=>f(a.p)).join('|'))}`;
+}
+$('plan').onsubmit=e=>{e.preventDefault();create()};
+$('again').onclick=create;
+$('back').onclick=()=>{if(cur>0&&!busy){cur--;show()}};
+$('gpx').onclick=()=>{
+  const r=hist[cur],t=`<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="gurutto-sanpo" xmlns="http://www.topografix.com/GPX/1/1"><trk><name>散歩 ${(r.len/1000).toFixed(2)}km</name><trkseg>${r.pts.map(p=>`<trkpt lat="${p[0]}" lon="${p[1]}"/>`).join('')}</trkseg></trk></gpx>`;
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([t],{type:'application/gpx+xml'}));a.download='sanpo.gpx';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+function stopTrack(){if(watch!==null)navigator.geolocation.clearWatch(watch);watch=null;me?.remove();me=null;$('track').textContent='現在位置を追う';$('track').setAttribute('aria-pressed','false')}
+$('track').onclick=()=>{
+  if(watch!==null)return stopTrack();
+  if(!navigator.geolocation)return geoErr({});
+  $('track').textContent='追うのを止める';$('track').setAttribute('aria-pressed','true');
+  watch=navigator.geolocation.watchPosition(p=>{const q=[p.coords.latitude,p.coords.longitude];if(!me){me=L.circleMarker(q,{radius:9,color:'#fff',weight:3,fillColor:'#1a6fe8',fillOpacity:1}).addTo(map);map.setView(q,17)}else{me.setLatLng(q);map.panInside(q,{padding:[60,60]})}},e=>{if(e.code===1)stopTrack();geoErr(e)},{enableHighAccuracy:true});
+};
+}
+</script>
+</body>
+</html>
